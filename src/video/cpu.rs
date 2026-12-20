@@ -104,21 +104,27 @@ impl CpuTopology {
         }
     }
 
+    /// По умолчанию задействуем все логические потоки (включая SMT/Hyper-Threading).
     pub fn recommended_workers(&self) -> usize {
-        self.physical_core_count()
+        self.max_workers_for_mode(crate::video::CoreMode::Auto)
     }
 
+    /// Максимум воркеров = число ЛОГИЧЕСКИХ потоков выбранных ядер.
+    /// Раньше считались физические ядра, из-за чего второй HT-поток каждого P-ядра простаивал.
     pub fn max_workers_for_mode(&self, core_mode: crate::video::CoreMode) -> usize {
         use crate::video::CoreMode;
 
         if !self.detected {
-            return self.fallback_worker_limit;
+            return self.fallback_worker_limit.max(1);
         }
 
+        let p_threads = logical_thread_count(&self.p_core_masks);
+        let e_threads = logical_thread_count(&self.e_core_masks);
+
         match core_mode {
-            CoreMode::POnly => self.p_core_masks.len().max(1),
-            CoreMode::EOnly => self.e_core_masks.len().max(1),
-            CoreMode::Auto => (self.p_core_masks.len() + self.e_core_masks.len()).max(1),
+            CoreMode::POnly => p_threads.max(1),
+            CoreMode::EOnly => e_threads.max(1),
+            CoreMode::Auto => (p_threads + e_threads).max(1),
         }
     }
 
@@ -126,110 +132,48 @@ impl CpuTopology {
         self.format_info(lang)
     }
 
+    /// Распределяет воркеров по ЛОГИЧЕСКИМ потокам.
+    ///
+    /// Порядок заполнения (для Auto на гибридных CPU):
+    ///   1. по одному потоку на каждое P-ядро;
+    ///   2. по одному потоку на каждое E-ядро;
+    ///   3. вторые (SMT/HT) потоки P-ядер.
+    /// Так при небольшом числе воркеров каждый получает целое ядро, а при максимуме
+    /// заняты все логические процессоры (на i5-14600K: 6 + 8 + 6 = 20).
+    ///
+    /// Маска слота — маска всего физического ядра: два воркера одного P-ядра
+    /// ограничены его HT-парой, а планировщик Windows сам раскладывает их по
+    /// двум логическим процессорам (и может перекинуть поток, если сосед занят).
     pub fn pick_worker_slots(&self, max_workers: usize, core_mode: crate::video::CoreMode) -> Vec<WorkerSlot> {
         use crate::video::CoreMode;
+
+        let max_workers = max_workers.max(1);
 
         if !self.detected {
             let count = max_workers.min(self.fallback_worker_limit).max(1);
             return vec![WorkerSlot::default(); count];
         }
 
-        match core_mode {
-            // POnly режим - только P-cores
-            CoreMode::POnly => {
-                if self.p_core_masks.is_empty() {
-                    return vec![WorkerSlot::default(); max_workers.min(4).max(1)];
-                }
-                let count = max_workers.min(self.p_core_masks.len()).max(1);
-                self.p_core_masks
-                    .iter()
-                    .take(count)
-                    .map(|&mask| WorkerSlot {
-                        affinity_mask: mask,
-                        is_p_core: true,
-                    })
-                    .collect()
-            }
+        let p_slots = smt_ordered_slots(&self.p_core_masks, true);
+        let e_slots = smt_ordered_slots(&self.e_core_masks, false);
 
-            // EOnly режим - только E-cores
-            CoreMode::EOnly => {
-                if self.e_core_masks.is_empty() {
-                    return vec![WorkerSlot::default(); max_workers.min(4).max(1)];
-                }
-                let count = max_workers.min(self.e_core_masks.len()).max(1);
-                self.e_core_masks
-                    .iter()
-                    .take(count)
-                    .map(|&mask| WorkerSlot {
-                        affinity_mask: mask,
-                        is_p_core: false,
-                    })
-                    .collect()
-            }
+        let ordered: Vec<WorkerSlot> = match core_mode {
+            CoreMode::POnly => p_slots.primary.into_iter().chain(p_slots.siblings).collect(),
+            CoreMode::EOnly => e_slots.primary.into_iter().chain(e_slots.siblings).collect(),
+            CoreMode::Auto => p_slots
+                .primary
+                .into_iter()
+                .chain(e_slots.primary)
+                .chain(p_slots.siblings)
+                .chain(e_slots.siblings)
+                .collect(),
+        };
 
-            // Auto режим - МИКС P и E cores для максимальной производительности
-            CoreMode::Auto => {
-                if self.p_core_masks.is_empty() && self.e_core_masks.is_empty() {
-                    return vec![WorkerSlot::default(); max_workers.min(4).max(1)];
-                }
-
-                let mut slots = Vec::with_capacity(max_workers);
-
-                // Если есть только один тип ядер - используем их
-                if self.p_core_masks.is_empty() {
-                    let count = max_workers.min(self.e_core_masks.len()).max(1);
-                    for &mask in self.e_core_masks.iter().take(count) {
-                        slots.push(WorkerSlot {
-                            affinity_mask: mask,
-                            is_p_core: false,
-                        });
-                    }
-                    return slots;
-                }
-
-                if self.e_core_masks.is_empty() {
-                    let count = max_workers.min(self.p_core_masks.len()).max(1);
-                    for &mask in self.p_core_masks.iter().take(count) {
-                        slots.push(WorkerSlot {
-                            affinity_mask: mask,
-                            is_p_core: true,
-                        });
-                    }
-                    return slots;
-                }
-
-                // Гибридный режим: используем ВСЕ P-cores, затем E-cores
-                // Приоритет P-cores для декодирования (более тяжелая задача)
-
-                // Добавляем все доступные P-cores
-                for &mask in self.p_core_masks.iter() {
-                    if slots.len() >= max_workers {
-                        break;
-                    }
-                    slots.push(WorkerSlot {
-                        affinity_mask: mask,
-                        is_p_core: true,
-                    });
-                }
-
-                // Добавляем E-cores до достижения max_workers
-                for &mask in self.e_core_masks.iter() {
-                    if slots.len() >= max_workers {
-                        break;
-                    }
-                    slots.push(WorkerSlot {
-                        affinity_mask: mask,
-                        is_p_core: false,
-                    });
-                }
-
-                if slots.is_empty() {
-                    vec![WorkerSlot::default(); max_workers.min(4).max(1)]
-                } else {
-                    slots
-                }
-            }
+        if ordered.is_empty() {
+            return vec![WorkerSlot::default(); max_workers.min(4)];
         }
+
+        ordered.into_iter().take(max_workers).collect()
     }
 
     pub fn format_info(&self, lang: Language) -> String {
@@ -278,6 +222,52 @@ impl CpuTopology {
             }
         }
     }
+}
+
+/// Суммарное число логических процессоров во всех масках ядер.
+fn logical_thread_count(core_masks: &[usize]) -> usize {
+    core_masks.iter().map(|mask| mask.count_ones() as usize).sum()
+}
+
+/// Слоты одного типа ядер, разбитые на «первые» потоки ядер и SMT-соседей.
+struct SmtSlots {
+    /// По одному слоту на физическое ядро.
+    primary: Vec<WorkerSlot>,
+    /// Дополнительные слоты для 2-го (3-го, ...) логического потока ядра.
+    siblings: Vec<WorkerSlot>,
+}
+
+/// Строит слоты: каждое ядро даёт столько слотов, сколько у него логических потоков.
+/// Порядок соседей чередуется по ядрам (core0, core1, ..., затем 3-й поток core0, ...),
+/// чтобы при частичной загрузке нагрузка распределялась равномерно.
+fn smt_ordered_slots(core_masks: &[usize], is_p_core: bool) -> SmtSlots {
+    let primary = core_masks
+        .iter()
+        .map(|&mask| WorkerSlot {
+            affinity_mask: mask,
+            is_p_core,
+        })
+        .collect();
+
+    let max_smt = core_masks
+        .iter()
+        .map(|mask| mask.count_ones() as usize)
+        .max()
+        .unwrap_or(0);
+
+    let mut siblings = Vec::new();
+    for smt_level in 1..max_smt {
+        for &mask in core_masks {
+            if (mask.count_ones() as usize) > smt_level {
+                siblings.push(WorkerSlot {
+                    affinity_mask: mask,
+                    is_p_core,
+                });
+            }
+        }
+    }
+
+    SmtSlots { primary, siblings }
 }
 
 #[cfg(target_os = "windows")]
@@ -484,4 +474,55 @@ pub struct DummyAffinityGuard;
 #[cfg(not(target_os = "windows"))]
 pub fn pin_current_thread(_mask: usize) -> DummyAffinityGuard {
     DummyAffinityGuard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::CoreMode;
+
+    /// i5-14600K: 6 P-ядер с HT (логические 0..11) + 8 E-ядер (12..19).
+    fn raptor_lake_14600k() -> CpuTopology {
+        CpuTopology {
+            p_core_masks: (0..6).map(|i| 0b11usize << (i * 2)).collect(),
+            e_core_masks: (12..20).map(|i| 1usize << i).collect(),
+            logical_processors: 20,
+            detected: true,
+            fallback_logical_processors: 0,
+            fallback_worker_limit: 0,
+        }
+    }
+
+    #[test]
+    fn uses_all_logical_threads_on_hybrid_cpu() {
+        let topo = raptor_lake_14600k();
+        assert_eq!(topo.max_workers_for_mode(CoreMode::Auto), 20);
+        assert_eq!(topo.max_workers_for_mode(CoreMode::POnly), 12);
+        assert_eq!(topo.max_workers_for_mode(CoreMode::EOnly), 8);
+        assert_eq!(topo.recommended_workers(), 20);
+
+        let slots = topo.pick_worker_slots(20, CoreMode::Auto);
+        assert_eq!(slots.len(), 20);
+        assert_eq!(slots.iter().filter(|s| s.is_p_core).count(), 12);
+        // Каждое P-ядро получает ровно два воркера (оба HT-потока).
+        for i in 0..6 {
+            let mask = 0b11usize << (i * 2);
+            assert_eq!(slots.iter().filter(|s| s.affinity_mask == mask).count(), 2);
+        }
+    }
+
+    #[test]
+    fn fills_whole_cores_before_smt_siblings() {
+        let topo = raptor_lake_14600k();
+        // 14 воркеров = 6 P + 8 E, по одному на физическое ядро.
+        let slots = topo.pick_worker_slots(14, CoreMode::Auto);
+        let mut masks: Vec<usize> = slots.iter().map(|s| s.affinity_mask).collect();
+        masks.sort_unstable();
+        masks.dedup();
+        assert_eq!(masks.len(), 14);
+
+        // 8 воркеров в POnly = 6 ядер + 2 HT-соседа.
+        assert_eq!(topo.pick_worker_slots(8, CoreMode::POnly).len(), 8);
+        assert_eq!(topo.pick_worker_slots(99, CoreMode::POnly).len(), 12);
+    }
 }

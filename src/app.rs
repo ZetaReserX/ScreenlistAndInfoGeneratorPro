@@ -19,6 +19,9 @@ use crate::upload::FastPicSubApp;
 use crate::utils::{copy_text_to_clipboard, format_duration, format_file_size_lang, is_video_file};
 use crate::video::*;
 
+#[cfg(test)]
+mod benchmark;
+
 pub struct ScreenlistApp {
     videos: Vec<VideoItem>,
     active_idx: Option<usize>,
@@ -118,13 +121,13 @@ impl ScreenlistApp {
     }
 
     fn is_duplicate_video(
-        &self,
+        videos: &[VideoItem],
         path: &Path,
         canonical: Option<&Path>,
         file_size: u64,
         content_hash: u64,
     ) -> bool {
-        self.videos.iter().any(|video| {
+        videos.iter().any(|video| {
             if video.path == path {
                 return true;
             }
@@ -172,12 +175,50 @@ impl ScreenlistApp {
         let mut skipped_duplicates = 0usize;
         let mut last_error = None;
 
+        let previous_count = self.videos.len();
+        let mut pending = Vec::new();
         for path in discovered_files {
             let file_size = fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
             let canonical_path = fs::canonicalize(&path).ok();
             let content_hash = compute_video_fingerprint(&path, file_size);
 
-            if self.is_duplicate_video(
+            if Self::is_duplicate_video(
+                &self.videos,
+                &path,
+                canonical_path.as_deref(),
+                file_size,
+                content_hash,
+            ) {
+                skipped_duplicates += 1;
+                continue;
+            }
+            pending.push((path, canonical_path, file_size, content_hash));
+        }
+
+        // При импорте одновременно строим до восьми индексов. Локальный пул
+        // освобождает потоки до генерации, а collect сохраняет порядок файлов.
+        let parallelism = pending.len().min(self.params.workers).min(8);
+        let pool = if parallelism > 1 {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(parallelism)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        let probe = |(path, _, size, _): &(PathBuf, Option<PathBuf>, u64, u64)| {
+            probe_video(path, *size)
+        };
+        let probes: Vec<_> = match pool {
+            Some(pool) => pool.install(|| pending.par_iter().map(probe).collect()),
+            None => pending.iter().map(probe).collect(),
+        };
+
+        for ((path, canonical_path, file_size, content_hash), probe) in pending.into_iter().zip(probes)
+        {
+            // Внутри новой группы дубликатом считается только успешно добавленное видео.
+            if Self::is_duplicate_video(
+                &self.videos[previous_count..],
                 &path,
                 canonical_path.as_deref(),
                 file_size,
@@ -193,7 +234,7 @@ impl ScreenlistApp {
                 .unwrap_or("video.mp4")
                 .to_owned();
 
-            match probe_video(&path, file_size) {
+            match probe {
                 Ok(probed) => {
                     self.videos.push(VideoItem {
                         path,
@@ -279,15 +320,11 @@ impl ScreenlistApp {
             return;
         }
 
-        println!("\n========== ПРОФИЛИРОВАНИЕ ==========");
-        let total_generation = std::time::Instant::now();
-
         let lang = self.lang();
         let mut unique_indices = indices;
         unique_indices.sort_unstable();
         unique_indices.dedup();
 
-        let probe_start = std::time::Instant::now();
         let tasks: Vec<(usize, PathBuf, String, u64, f64, u32, u32)> = unique_indices
             .into_iter()
             .filter_map(|index| {
@@ -306,7 +343,6 @@ impl ScreenlistApp {
                 })
             })
             .collect();
-        println!("[PROFILE] Probe {} videos: {:.2?}", tasks.len(), probe_start.elapsed());
 
         if tasks.is_empty() {
             self.status_line = lang
@@ -366,6 +402,13 @@ impl ScreenlistApp {
 
             let mut total_p_frames = 0usize;
             let mut total_e_frames = 0usize;
+            // При длинной очереди распараллеливаем в первую очередь по видео.
+            // Для одного файла по-прежнему доступен весь пул.
+            let workers_per_video = if params.hwaccel {
+                worker_count
+            } else {
+                worker_count.div_ceil(tasks.len())
+            };
 
             let process_video = |(video_idx, path, file_name, file_size, duration, width, height): (usize, PathBuf, String, u64, f64, u32, u32)| -> Option<(usize, usize)> {
                 let _ = tx.send(WorkerMsg::VideoStarted { video_idx });
@@ -383,133 +426,77 @@ impl ScreenlistApp {
                 let aspect = height as f64 / width.max(1) as f64;
                 let thumb_h = ((thumb_w as f64 * aspect).round() as u32).max(36);
 
-                // ОПТИМИЗАЦИЯ #4: Декодируем сразу в целевое разрешение (30-50% ускорение!)
-                // Декодируем напрямую в размер thumbnail, избегая последующего resize
-                // Это устраняет overhead на масштабирование после декодирования
-                let decode_w = thumb_w;
-                let decode_h = thumb_h;
                 let total_frames = params.frame_count.max(1);
                 let screenshot_count = params.screenshot_count.min(10);
                 let total_work_frames = total_frames + screenshot_count;
-
-                let safe_end = (duration - 0.05).max(duration * 0.90).max(0.0);
-                let step = safe_end / (total_frames as f64 + 1.0);
-
-                let timestamps: Vec<(usize, f64)> = (0..total_frames)
-                    .map(|index| (index, step * (index as f64 + 1.0)))
-                    .collect();
-
-                let min_chunks =
-                    (total_frames + MAX_FRAMES_PER_DECODER_TASK - 1) / MAX_FRAMES_PER_DECODER_TASK;
-
-                let chunk_count = worker_count
-                    .min(total_frames)
-                    .max(min_chunks)
-                    .min(total_frames);
-
-                let base_size = total_frames / chunk_count;
-                let remainder = total_frames % chunk_count;
-
-                let mut chunks = Vec::with_capacity(chunk_count);
-                let mut offset = 0usize;
-
-                for chunk_idx in 0..chunk_count {
-                    let chunk_size = base_size + usize::from(chunk_idx < remainder);
-                    let end = offset + chunk_size;
-                    chunks.push(timestamps[offset..end].to_vec());
-                    offset = end;
-                }
-
                 let done_counter = AtomicUsize::new(0);
 
-                // Контейнер разбирается один раз на видео (avformat_open_input + find_stream_info),
-                // потоки rayon создают только кодек-контексты. С hwaccel остаётся старый путь.
+                let safe_end = (duration - 0.05).max(duration * 0.90).max(0.0);
+                let timestamps = |count: usize| {
+                    let step = safe_end / (count as f64 + 1.0);
+                    (1..=count).map(|i| step * i as f64).collect::<Vec<_>>()
+                };
+                let grid_times = timestamps(total_frames);
+                let shot_times = timestamps(screenshot_count);
+
+                // Скриншоты и миниатюры идут в один пул. Внутри задачи размеры
+                // одинаковы, поэтому переиспользуются кодек и контекст swscale.
+                let shot_workers = if params.hwaccel {
+                    screenshot_count
+                } else {
+                    workers_per_video
+                };
+                let shots = split_frame_times(&shot_times, shot_workers)
+                    .map(|times| (true, times, width.max(64), height.max(36)));
+                let grid = split_frame_times(&grid_times, workers_per_video)
+                    .map(|times| (false, times, thumb_w, thumb_h));
+                let work: Vec<_> = shots.chain(grid).collect();
+
                 let shared_demuxer = if params.hwaccel {
                     None
                 } else {
                     ffmpeg::SharedDemuxer::open(&path).ok()
                 };
 
-                // Кадры сетки и скриншоты обрабатываются одним проходом по пулу: нет барьера
-                // между ними, а тяжёлые полноразмерные скриншоты идут первыми и не образуют хвост.
-                let full_w = width.max(64);
-                let full_h = height.max(36);
-                let ss_step = safe_end / (screenshot_count as f64 + 1.0);
+                // process_video уже выполняется в пуле генерации. Rayon собирает
+                // результаты в порядке входных срезов независимо от порядка завершения.
+                let parts: Result<Vec<_>, String> = work
+                    .into_par_iter()
+                    .with_max_len(1)
+                    .map(|(is_shot, times, w, h)| {
+                        let slot = slots[rayon::current_thread_index().unwrap_or(0)];
+                        extract_chunk_frames_rgb(
+                            &path,
+                            times,
+                            w,
+                            h,
+                            params.turbo_keyframe,
+                            params.hwaccel,
+                            slot,
+                            &done_counter,
+                            total_work_frames,
+                            video_idx,
+                            &tx,
+                            shared_demuxer.as_ref(),
+                        )
+                        .map(|frames| (is_shot, slot.is_p_core, frames))
+                    })
+                    .collect();
+                drop(shared_demuxer);
 
-                // (is_screenshot, chunk, w, h)
-                let mut work: Vec<(bool, Vec<(usize, f64)>, u32, u32)> =
-                    Vec::with_capacity(chunks.len() + screenshot_count);
-                for index in 0..screenshot_count {
-                    work.push((
-                        true,
-                        vec![(index, ss_step * (index as f64 + 1.0))],
-                        full_w,
-                        full_h,
-                    ));
-                }
-                for chunk in chunks {
-                    work.push((false, chunk, decode_w, decode_h));
-                }
-
-                let combined: Result<Vec<(bool, bool, Vec<(usize, CapturedFrame)>)>, String> =
-                    pool.install(|| {
-                        work.par_iter()
-                            .with_max_len(1)
-                            .map(|(is_ss, chunk, w, h)| {
-                                let worker_idx = rayon::current_thread_index().unwrap_or(0);
-                                let slot = slots[worker_idx % slots.len()];
-
-                                extract_chunk_frames_rgb(
-                                    &path,
-                                    chunk,
-                                    *w,
-                                    *h,
-                                    params.turbo_keyframe,
-                                    params.hwaccel,
-                                    slot,
-                                    &done_counter,
-                                    total_work_frames,
-                                    video_idx,
-                                    &tx,
-                                    shared_demuxer.as_ref(),
-                                )
-                                    .map(|frames| (*is_ss, slot.is_p_core, frames))
-                            })
-                            .collect()
-                    });
-
-                let (extracted, ss_extracted_pre): (
-                    Result<Vec<(bool, Vec<(usize, CapturedFrame)>)>, String>,
-                    Result<Vec<(bool, Vec<(usize, CapturedFrame)>)>, String>,
-                ) = match combined {
-                    Err(error) => (Err(error.clone()), Err(error)),
-                    Ok(all) => {
-                        let mut frame_parts = Vec::new();
-                        let mut shot_parts = Vec::new();
-                        for (is_ss, is_p_core, part) in all {
-                            if is_ss {
-                                shot_parts.push((is_p_core, part));
-                            } else {
-                                frame_parts.push((is_p_core, part));
-                            }
-                        }
-                        (Ok(frame_parts), Ok(shot_parts))
-                    }
-                };
-
-                let parts = match extracted {
+                let parts = match parts {
+                    Ok(parts) => parts,
                     Err(error) => {
                         let _ = tx.send(WorkerMsg::VideoError { video_idx, error });
                         return None;
                     }
-                    Ok(parts) => parts,
                 };
 
-                let mut indexed_frames = Vec::with_capacity(total_frames);
+                let mut frames = Vec::with_capacity(total_frames);
+                let mut screenshots = Vec::with_capacity(screenshot_count);
                 let mut p_frames = 0usize;
                 let mut e_frames = 0usize;
-
-                for (is_p_core, part) in parts {
+                for (is_shot, is_p_core, part) in parts {
                     if topology.is_hybrid() {
                         if is_p_core {
                             p_frames += part.len();
@@ -517,62 +504,28 @@ impl ScreenlistApp {
                             e_frames += part.len();
                         }
                     }
-
-                    indexed_frames.extend(part);
+                    if is_shot {
+                        screenshots.extend(part);
+                    } else {
+                        frames.extend(part);
+                    }
                 }
 
-                if indexed_frames.len() != total_frames {
+                if frames.len() != total_frames || screenshots.len() != screenshot_count {
+                    let received = frames.len() + screenshots.len();
                     let _ = tx.send(WorkerMsg::VideoError {
                         video_idx,
                         error: match params.lang {
-                            Language::Ru => format!(
-                                "Получено {} кадров вместо {}.",
-                                indexed_frames.len(),
-                                total_frames
-                            ),
-                            Language::En => format!(
-                                "Decoded {} frames instead of {}.",
-                                indexed_frames.len(),
-                                total_frames
-                            ),
+                            Language::Ru => {
+                                format!("Получено {received} кадров вместо {total_work_frames}.")
+                            }
+                            Language::En => {
+                                format!("Decoded {received} frames instead of {total_work_frames}.")
+                            }
                         },
                     });
                     return None;
                 }
-
-                indexed_frames.sort_by_key(|(frame_idx, _)| *frame_idx);
-                let frames: Vec<CapturedFrame> =
-                    indexed_frames.into_iter().map(|(_, frame)| frame).collect();
-
-                // Извлечение полноразмерных скриншотов (от 0 до 10)
-                let mut screenshots = Vec::with_capacity(screenshot_count);
-                if screenshot_count > 0 {
-                    // Скриншоты уже извлечены общим проходом выше
-                    let ss_extracted = ss_extracted_pre;
-
-                    match ss_extracted {
-                        Err(error) => {
-                            let _ = tx.send(WorkerMsg::VideoError { video_idx, error });
-                            return None;
-                        }
-                        Ok(ss_parts) => {
-                            let mut indexed_ss = Vec::with_capacity(screenshot_count);
-                            for (is_p_core, part) in ss_parts {
-                                if topology.is_hybrid() {
-                                    if is_p_core {
-                                        p_frames += part.len();
-                                    } else {
-                                        e_frames += part.len();
-                                    }
-                                }
-                                indexed_ss.extend(part);
-                            }
-                            indexed_ss.sort_by_key(|(idx, _)| *idx);
-                            screenshots = indexed_ss.into_iter().map(|(_, frame)| frame).collect();
-                        }
-                    }
-                }
-
 
                 let (sheet, sheet_thumb_w, sheet_thumb_h) = compose_contact_sheet(
                     &file_name,
@@ -584,7 +537,6 @@ impl ScreenlistApp {
                     params,
                     &font_bytes,
                 );
-
 
                 let _ = tx.send(WorkerMsg::VideoFinished {
                     video_idx,
@@ -618,9 +570,6 @@ impl ScreenlistApp {
                 total_p_frames,
                 total_e_frames,
             });
-
-            println!("[PROFILE] ИТОГО генерация: {:.2?}", total_generation.elapsed());
-            println!("====================================\n");
         });
     }
 

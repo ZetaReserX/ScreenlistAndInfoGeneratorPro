@@ -1,5 +1,7 @@
-// Закомментировать эту строку для профилирования (чтобы видеть консоль):
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    not(any(debug_assertions, test, feature = "profile-frames")),
+    windows_subsystem = "windows"
+)]
 
 mod config;
 mod i18n;

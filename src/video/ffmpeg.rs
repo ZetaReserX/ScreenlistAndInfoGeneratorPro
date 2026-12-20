@@ -3,7 +3,7 @@
 use image::RgbImage;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -76,19 +76,18 @@ unsafe extern "C" {
     fn sl_demuxer_close(dm: *mut c_void);
     fn sl_demuxer_fetch(
         dm: *mut c_void,
+        bd: *mut c_void,
         timestamp_sec: f64,
         turbo_keyframe: c_int,
         err_buf: *mut c_char,
         err_cap: usize,
-    ) -> *mut c_void;
-    fn sl_batch_free(batch: *mut c_void);
+    ) -> c_int;
 
     // Декодер, работающий только с пакетами из демуксера (по одному на поток).
     fn sl_batch_decoder_open(dm: *mut c_void, err_buf: *mut c_char, err_cap: usize) -> *mut c_void;
     fn sl_batch_decoder_close(bd: *mut c_void);
     fn sl_batch_decode_rgb(
         bd: *mut c_void,
-        batch: *mut c_void,
         target_w: u32,
         target_h: u32,
         turbo_keyframe: c_int,
@@ -335,6 +334,20 @@ pub fn probe_video(path: &Path, file_size: u64) -> Result<ProbedMedia, String> {
     })
 }
 
+// swscale получает размеры и шаг строки как signed int. Запас в конце
+// принадлежит буферу, но не входит в видимые пиксели RgbImage.
+const RGB_PADDING: usize = 64;
+
+fn rgb_frame_bytes(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 || width > i32::MAX as u32 / 3 || height > i32::MAX as u32 {
+        return Err("Invalid RGB frame dimensions.".to_owned());
+    }
+    (width as usize * 3)
+        .checked_mul(height as usize)
+        .filter(|&len| len <= isize::MAX as usize - RGB_PADDING)
+        .ok_or_else(|| "Frame buffer overflow.".to_owned())
+}
+
 // SAFETY: контекст libav не разделяется между потоками одновременно: декодер
 // принадлежит одной задаче, а между задачами передаётся только через Mutex-пул.
 unsafe impl Send for LibavDecoder {}
@@ -372,12 +385,8 @@ impl LibavDecoder {
         target_h: u32,
         turbo_keyframe: bool,
     ) -> Result<RgbImage, String> {
-        let frame_bytes = (target_w as usize)
-            .checked_mul(target_h as usize)
-            .and_then(|px| px.checked_mul(3))
-            .ok_or_else(|| "Frame buffer overflow.".to_owned())?;
-
-        let mut rgb_buf = vec![0u8; frame_bytes + 64];
+        let frame_bytes = rgb_frame_bytes(target_w, target_h)?;
+        let mut rgb_buf = vec![0u8; frame_bytes + RGB_PADDING];
         let mut err_buf = [0 as c_char; 512];
 
         let ret = unsafe {
@@ -413,20 +422,22 @@ impl Drop for LibavDecoder {
     }
 }
 
-/// Контейнер, открытый один раз на видео. Чтение пакетов (seek + read_frame)
-/// сериализуется Mutex'ом, а декодирование идёт параллельно в `BatchDecoder`.
-#[allow(dead_code)]
-pub struct SharedDemuxer {
-    raw: *mut c_void,
-    lock: std::sync::Mutex<()>,
+struct DemuxerHandle(*mut c_void);
+
+// SAFETY: единственный владелец контекста. Чтение параметров потока при
+// открытии декодера и seek/read_frame защищены одним и тем же Mutex.
+unsafe impl Send for DemuxerHandle {}
+
+impl Drop for DemuxerHandle {
+    fn drop(&mut self) {
+        unsafe { sl_demuxer_close(self.0) }
+    }
 }
 
-// SAFETY: все обращения к AVFormatContext идут через `fetch` под Mutex,
-// поэтому из нескольких потоков одновременно он не используется.
-unsafe impl Send for SharedDemuxer {}
-unsafe impl Sync for SharedDemuxer {}
+pub struct SharedDemuxer {
+    inner: Mutex<DemuxerHandle>,
+}
 
-#[allow(dead_code)]
 impl SharedDemuxer {
     pub fn open(path: &Path) -> Result<Self, String> {
         init();
@@ -439,19 +450,48 @@ impl SharedDemuxer {
         }
 
         Ok(Self {
-            raw,
-            lock: std::sync::Mutex::new(()),
+            inner: Mutex::new(DemuxerHandle(raw)),
         })
     }
+}
 
-    /// Делает seek к ключевому кадру перед `timestamp_sec` и забирает пакеты,
-    /// нужные декодеру. Вызовы сериализуются внутренним Mutex'ом.
-    pub fn fetch(&self, timestamp_sec: f64, turbo_keyframe: bool) -> Result<PacketBatch, String> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+/// Пакеты и контекст кодека принадлежат одной задаче. Демуксер нужен
+/// только для копирования параметров потока и заполнения очередного батча.
+pub struct BatchDecoder<'a> {
+    demuxer: &'a SharedDemuxer,
+    raw: *mut c_void,
+}
+
+impl<'a> BatchDecoder<'a> {
+    pub fn open(demuxer: &'a SharedDemuxer) -> Result<Self, String> {
         let mut err_buf = [0 as c_char; 512];
+        let dm = demuxer.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = unsafe { sl_batch_decoder_open(dm.0, err_buf.as_mut_ptr(), err_buf.len()) };
+        if raw.is_null() {
+            return Err(read_err_buf(&err_buf));
+        }
 
-        let raw = unsafe {
+        Ok(Self { demuxer, raw })
+    }
+
+    pub fn decode_rgb(
+        &mut self,
+        timestamp_sec: f64,
+        target_w: u32,
+        target_h: u32,
+        turbo_keyframe: bool,
+    ) -> Result<RgbImage, String> {
+        let frame_bytes = rgb_frame_bytes(target_w, target_h)?;
+
+        let mut err_buf = [0 as c_char; 512];
+        #[cfg(feature = "profile-frames")]
+        let start = std::time::Instant::now();
+        let dm = self.demuxer.inner.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "profile-frames")]
+        let locked = std::time::Instant::now();
+        let fetched = unsafe {
             sl_demuxer_fetch(
+                dm.0,
                 self.raw,
                 timestamp_sec,
                 c_int::from(turbo_keyframe),
@@ -459,89 +499,17 @@ impl SharedDemuxer {
                 err_buf.len(),
             )
         };
-
-        if raw.is_null() {
+        drop(dm);
+        if fetched != 0 {
             return Err(read_err_buf(&err_buf));
         }
 
-        Ok(PacketBatch { raw })
-    }
-}
-
-impl Drop for SharedDemuxer {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                sl_demuxer_close(self.raw);
-            }
-        }
-    }
-}
-
-/// Набор пакетов для одного кадра. Не привязан к демуксеру и после `fetch`
-/// может быть передан в другой поток.
-#[allow(dead_code)]
-pub struct PacketBatch {
-    raw: *mut c_void,
-}
-
-// SAFETY: пакеты полностью принадлежат батчу и используются одним потоком.
-unsafe impl Send for PacketBatch {}
-
-impl Drop for PacketBatch {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                sl_batch_free(self.raw);
-            }
-        }
-    }
-}
-
-/// Декодер, который работает только с кодек-контекстом и готовыми пакетами,
-/// без разбора контейнера. Создаётся по одному на поток.
-#[allow(dead_code)]
-pub struct BatchDecoder {
-    raw: *mut c_void,
-}
-
-// SAFETY: контекст принадлежит одному владельцу, к AVFormatContext не обращается.
-unsafe impl Send for BatchDecoder {}
-
-#[allow(dead_code)]
-impl BatchDecoder {
-    pub fn open(demuxer: &SharedDemuxer) -> Result<Self, String> {
-        let mut err_buf = [0 as c_char; 512];
-
-        // Параметры кодека копируются при создании, поэтому декодер не держит ссылок на демуксер.
-        let raw = unsafe { sl_batch_decoder_open(demuxer.raw, err_buf.as_mut_ptr(), err_buf.len()) };
-        if raw.is_null() {
-            return Err(read_err_buf(&err_buf));
-        }
-
-        Ok(Self { raw })
-    }
-
-    pub fn decode_rgb(
-        &mut self,
-        batch: &PacketBatch,
-        target_w: u32,
-        target_h: u32,
-        turbo_keyframe: bool,
-    ) -> Result<RgbImage, String> {
-        let frame_bytes = (target_w as usize)
-            .checked_mul(target_h as usize)
-            .and_then(|px| px.checked_mul(3))
-            .ok_or_else(|| "Frame buffer overflow.".to_owned())?;
-
-        // +64 байта запаса: sws_scale может писать чуть за границу строки.
-        let mut rgb_buf = vec![0u8; frame_bytes + 64];
-        let mut err_buf = [0 as c_char; 512];
-
+        #[cfg(feature = "profile-frames")]
+        let decode_start = std::time::Instant::now();
+        let mut rgb_buf = vec![0u8; frame_bytes + RGB_PADDING];
         let ret = unsafe {
             sl_batch_decode_rgb(
                 self.raw,
-                batch.raw,
                 target_w,
                 target_h,
                 c_int::from(turbo_keyframe),
@@ -550,6 +518,13 @@ impl BatchDecoder {
                 err_buf.len(),
             )
         };
+        #[cfg(feature = "profile-frames")]
+        println!(
+            "[PROFILE] {target_w}x{target_h} t={timestamp_sec:.3}s wait={:.2?} fetch={:.2?} decode={:.2?}",
+            locked.duration_since(start),
+            decode_start.duration_since(locked),
+            decode_start.elapsed()
+        );
 
         if ret != 0 {
             return Err(read_err_buf(&err_buf));
@@ -561,12 +536,26 @@ impl BatchDecoder {
     }
 }
 
-impl Drop for BatchDecoder {
+impl Drop for BatchDecoder<'_> {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             unsafe {
                 sl_batch_decoder_close(self.raw);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rgb_frame_bytes;
+
+    #[test]
+    fn checks_rgb_stride_and_dimensions_before_calling_swscale() {
+        assert_eq!(rgb_frame_bytes(293, 165).unwrap(), 293 * 165 * 3);
+        assert!(rgb_frame_bytes(0, 165).is_err());
+        assert!(rgb_frame_bytes(293, 0).is_err());
+        assert!(rgb_frame_bytes(i32::MAX as u32 / 3 + 1, 1).is_err());
+        assert!(rgb_frame_bytes(1, u32::MAX).is_err());
     }
 }

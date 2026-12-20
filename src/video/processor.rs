@@ -131,9 +131,23 @@ pub fn clear_decoder_cache() {
     drop(drained);
 }
 
+/// Нарезаем уже упорядоченные временные точки без копирования. Лимит
+/// длины оставляет свободным воркерам возможность забрать часть длинной задачи.
+pub fn split_frame_times(mut times: &[f64], workers: usize) -> impl Iterator<Item = &[f64]> {
+    let min_chunks = times
+        .len()
+        .div_ceil(crate::config::MAX_FRAMES_PER_DECODER_TASK);
+    let chunks = workers.max(min_chunks).min(times.len());
+    (0..chunks).map(move |i| {
+        let (part, rest) = times.split_at(times.len().div_ceil(chunks - i));
+        times = rest;
+        part
+    })
+}
+
 pub fn extract_chunk_frames_rgb(
     path: &Path,
-    chunk: &[(usize, f64)],
+    chunk: &[f64],
     target_w: u32,
     target_h: u32,
     turbo_keyframe: bool,
@@ -144,13 +158,12 @@ pub fn extract_chunk_frames_rgb(
     video_idx: usize,
     tx: &Sender<WorkerMsg>,
     shared: Option<&ffmpeg::SharedDemuxer>,
-) -> Result<Vec<(usize, CapturedFrame)>, String> {
+) -> Result<Vec<CapturedFrame>, String> {
     if chunk.is_empty() {
         return Ok(Vec::new());
     }
 
     let _affinity_guard = pin_current_thread(slot.affinity_mask);
-    let decode_start = std::time::Instant::now();
 
     // Быстрый путь: контейнер уже разобран общим демуксером, здесь создаётся только
     // кодек-контекст (без avformat_open_input/find_stream_info).
@@ -158,38 +171,12 @@ pub fn extract_chunk_frames_rgb(
     // Старый декодер открывается лениво и только если пакетный путь не сработал.
     let mut decoder: Option<ffmpeg::LibavDecoder> = None;
 
-    // ОПТИМИЗАЦИЯ #12: Сортируем timestamps для последовательного чтения (минимизируем seek)
-    // Это даёт 20-30% ускорение за счёт более эффективного доступа к видеопотоку
-    // Используем with_capacity для предотвращения реаллокаций при копировании
-    let mut sorted_chunk = Vec::with_capacity(chunk.len());
-    sorted_chunk.extend_from_slice(chunk);
-    sorted_chunk.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut result = Vec::with_capacity(sorted_chunk.len());
-
-    for &(frame_idx, timestamp) in &sorted_chunk {
-        let mut image_opt: Option<RgbImage> = None;
-
-        if let (Some(dm), Some(bd)) = (shared, batch_decoder.as_mut()) {
-            let t_fetch = std::time::Instant::now();
-            let fetched = dm.fetch(timestamp, turbo_keyframe);
-            let fetch_time = t_fetch.elapsed();
-            if let Ok(batch) = fetched {
-                let t_dec = std::time::Instant::now();
-                let decoded = bd.decode_rgb(&batch, target_w, target_h, turbo_keyframe);
-                println!(
-                    "[PROFILE] frame {}x{} t={:.1}s: fetch+wait {:.2?}, decode {:.2?}",
-                    target_w,
-                    target_h,
-                    timestamp,
-                    fetch_time,
-                    t_dec.elapsed()
-                );
-                if let Ok(img) = decoded {
-                    image_opt = Some(img);
-                }
-            }
-        }
+    let mut result = Vec::with_capacity(chunk.len());
+    for &timestamp in chunk {
+        let image_opt = batch_decoder.as_mut().and_then(|bd| {
+            bd.decode_rgb(timestamp, target_w, target_h, turbo_keyframe)
+                .ok()
+        });
 
         let image = match image_opt {
             Some(img) => img,
@@ -219,20 +206,13 @@ pub fn extract_chunk_frames_rgb(
             });
         }
 
-        result.push((
-            frame_idx,
-            CapturedFrame {
-                timestamp,
-                rgb: Arc::new(image),
-            },
-        ));
+        result.push(CapturedFrame {
+            timestamp,
+            rgb: Arc::new(image),
+        });
     }
 
-    if !result.is_empty() {
-        println!("[PROFILE] Chunk {} frames: {:.2?}", result.len(), decode_start.elapsed());
-    }
-
-    // Возвращаем открытый декодер в кэш потока для следующего chunk'а/скриншота
+    // Резервный декодер возвращается в общий пул.
     if let Some(dec) = decoder {
         store_cached_decoder(path, hwaccel, dec);
     }
@@ -385,7 +365,6 @@ pub fn compose_contact_sheet(
     params: RenderParams,
     font_bytes: &[u8],
 ) -> (RgbImage, u32, u32) {
-    let total_start = std::time::Instant::now();
     let cols = params.columns.max(1) as u32;
     let rows = ((frames.len() as u32 + cols - 1) / cols).max(1);
 
@@ -472,23 +451,20 @@ pub fn compose_contact_sheet(
     // Используем выбранное пользователем качество resize
     let filter_type = params.resize_quality.to_filter_type();
 
-    let compose_start = std::time::Instant::now();
-
-    let resized_frames: Vec<Option<RgbImage>> = frames
-        .par_iter()
-        .map(|frame| {
-            if frame.rgb.width() == thumb_w && frame.rgb.height() == thumb_h {
-                None
-            } else {
-                Some(image::imageops::resize(
-                    frame.rgb.as_ref(),
-                    thumb_w,
-                    thumb_h,
-                    filter_type,
-                ))
-            }
-        })
-        .collect();
+    // При первой генерации FFmpeg уже выдал нужный размер. Rayon нужен
+    // только при изменении сетки или наличии кадров другого размера.
+    let needs_resize = |frame: &CapturedFrame| frame.rgb.dimensions() != (thumb_w, thumb_h);
+    let mut resized_frames = Vec::new();
+    if frames.iter().any(needs_resize) {
+        frames
+            .par_iter()
+            .map(|frame| {
+                needs_resize(frame).then(|| {
+                    image::imageops::resize(frame.rgb.as_ref(), thumb_w, thumb_h, filter_type)
+                })
+            })
+            .collect_into_vec(&mut resized_frames);
+    }
 
     for (index, frame) in frames.iter().enumerate() {
         let col = index as u32 % cols;
@@ -497,24 +473,18 @@ pub fn compose_contact_sheet(
         let x0 = padding + col * (thumb_w + gap);
         let y0 = header_height + padding + row * (thumb_h + gap);
 
-        let resized = resized_frames[index]
-            .as_ref()
+        let resized = resized_frames
+            .get(index)
+            .and_then(Option::as_ref)
             .unwrap_or_else(|| frame.rgb.as_ref());
         let source_raw = resized.as_raw();
         let destination = canvas.as_mut();
 
-        // ОПТИМИЗАЦИЯ: Используем unsafe для копирования пикселей
         for py in 0..thumb_h as usize {
             let source_offset = py * row_bytes;
             let destination_offset = (y0 as usize + py) * canvas_stride + x0 as usize * 3;
-
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source_raw.as_ptr().add(source_offset),
-                    destination.as_mut_ptr().add(destination_offset),
-                    row_bytes
-                );
-            }
+            destination[destination_offset..destination_offset + row_bytes]
+                .copy_from_slice(&source_raw[source_offset..source_offset + row_bytes]);
         }
 
         if params.show_timestamps {
@@ -541,9 +511,6 @@ pub fn compose_contact_sheet(
             }
         }
     }
-
-    println!("[PROFILE] Compose: {:.2?}", compose_start.elapsed());
-    println!("[PROFILE] Total sheet: {:.2?}", total_start.elapsed());
 
     (canvas, thumb_w, thumb_h)
 }
@@ -898,5 +865,36 @@ fn format_columns_word_lang(columns: usize, lang: Language) -> String {
             format!("{} {}", columns, word)
         }
         Language::En => format!("{} columns", columns),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_frame_times;
+    use crate::config::MAX_FRAMES_PER_DECODER_TASK;
+
+    #[test]
+    fn chunks_preserve_every_timestamp_in_order() {
+        let times: Vec<_> = (1..=120).map(|v| v as f64 * 1.25).collect();
+        for len in 0..=times.len() {
+            for workers in [1, 2, 3, 8, 20, 32] {
+                let parts: Vec<_> = split_frame_times(&times[..len], workers).collect();
+                assert_eq!(parts.concat(), &times[..len]);
+                assert!(parts.iter().all(|part| (1..=MAX_FRAMES_PER_DECODER_TASK)
+                    .contains(&part.len())));
+                assert!(parts.len() >= workers.min(len));
+            }
+        }
+    }
+
+    #[test]
+    fn long_queue_reuses_decoders_but_single_video_can_fill_pool() {
+        let grid = [0.0; 32];
+        let shots = [0.0; 4];
+        let sizes: Vec<_> = split_frame_times(&grid, 1).map(<[_]>::len).collect();
+        assert_eq!(sizes, [11, 11, 10]);
+        assert_eq!(split_frame_times(&shots, 1).count(), 1);
+        assert_eq!(split_frame_times(&grid, 20).count(), 20);
+        assert_eq!(split_frame_times(&shots, 20).count(), 4);
     }
 }

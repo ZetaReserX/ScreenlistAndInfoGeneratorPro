@@ -511,12 +511,22 @@ typedef struct SlDemuxer {
     int64_t start_time;
 } SlDemuxer;
 
+// Keep the bounded set of packet headers with the decoder. Payload references
+// are released after each decode, before the next seek on this worker.
+enum { SL_MAX_PACKETS = 256 };
 typedef struct SlPacketBatch {
-    AVPacket **pkts;
+    AVPacket *pkts[SL_MAX_PACKETS];
     int count;
-    int cap;
     int64_t target_pts;
 } SlPacketBatch;
+
+typedef struct SlBatchDecoder {
+    AVCodecContext *codec_ctx;
+    AVFrame *frame;
+    AVFrame *best_frame;
+    struct SwsContext *sws_ctx;
+    SlPacketBatch batch;
+} SlBatchDecoder;
 
 void sl_demuxer_close(SlDemuxer *dm) {
     if (!dm) return;
@@ -565,38 +575,17 @@ SlDemuxer* sl_demuxer_open(const char *path, char *err_buf, size_t err_cap) {
     return dm;
 }
 
-void sl_batch_free(SlPacketBatch *batch) {
-    if (!batch) return;
+static void batch_clear(SlPacketBatch *batch) {
     for (int i = 0; i < batch->count; i++) {
-        av_packet_free(&batch->pkts[i]);
+        av_packet_unref(batch->pkts[i]);
     }
-    free(batch->pkts);
-    free(batch);
-}
-
-static int batch_push(SlPacketBatch *batch, AVPacket *src) {
-    if (batch->count == batch->cap) {
-        int new_cap = batch->cap ? batch->cap * 2 : 16;
-        AVPacket **grown = (AVPacket **)realloc(batch->pkts, sizeof(AVPacket *) * (size_t)new_cap);
-        if (!grown) return -1;
-        batch->pkts = grown;
-        batch->cap = new_cap;
-    }
-    AVPacket *copy = av_packet_alloc();
-    if (!copy) return -1;
-    av_packet_move_ref(copy, src);
-    batch->pkts[batch->count++] = copy;
-    return 0;
+    batch->count = 0;
 }
 
 // Seeks to the keyframe before timestamp_sec and collects the packets the decoder needs.
 // Not thread-safe: the caller must hold a lock around this call.
-SlPacketBatch* sl_demuxer_fetch(SlDemuxer *dm, double timestamp_sec, int turbo_keyframe, char *err_buf, size_t err_cap) {
-    SlPacketBatch *batch = (SlPacketBatch *)calloc(1, sizeof(SlPacketBatch));
-    if (!batch) {
-        write_err(err_buf, err_cap, "Out of memory", 0);
-        return NULL;
-    }
+int sl_demuxer_fetch(SlDemuxer *dm, SlBatchDecoder *bd, double timestamp_sec, int turbo_keyframe, char *err_buf, size_t err_cap) {
+    SlPacketBatch *batch = &bd->batch;
 
     double tb = av_q2d(dm->time_base);
     int64_t base_pts = (dm->start_time != AV_NOPTS_VALUE) ? dm->start_time : 0;
@@ -607,17 +596,20 @@ SlPacketBatch* sl_demuxer_fetch(SlDemuxer *dm, double timestamp_sec, int turbo_k
         av_seek_frame(dm->fmt_ctx, dm->stream_index, 0, AVSEEK_FLAG_BACKWARD);
     }
 
-    AVPacket *pkt = av_packet_alloc();
-    if (!pkt) {
-        write_err(err_buf, err_cap, "Failed to allocate packet", 0);
-        sl_batch_free(batch);
-        return NULL;
-    }
-
-    const int max_packets = turbo_keyframe ? 64 : 256;
+    const int max_packets = turbo_keyframe ? 64 : SL_MAX_PACKETS;
     int extra_after_target = -1;
 
     while (batch->count < max_packets) {
+        AVPacket *pkt = batch->pkts[batch->count];
+        if (!pkt) {
+            pkt = av_packet_alloc();
+            if (!pkt) {
+                batch_clear(batch);
+                write_err(err_buf, err_cap, "Failed to allocate packet", 0);
+                return -1;
+            }
+            batch->pkts[batch->count] = pkt;
+        }
         if (av_read_frame(dm->fmt_ctx, pkt) < 0) break;
         if (pkt->stream_index != dm->stream_index) {
             av_packet_unref(pkt);
@@ -627,7 +619,7 @@ SlPacketBatch* sl_demuxer_fetch(SlDemuxer *dm, double timestamp_sec, int turbo_k
         int is_key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
         int64_t pkt_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
 
-        if (batch_push(batch, pkt) < 0) break;
+        batch->count++;
 
         if (turbo_keyframe) {
             if (is_key) break;
@@ -638,27 +630,18 @@ SlPacketBatch* sl_demuxer_fetch(SlDemuxer *dm, double timestamp_sec, int turbo_k
             extra_after_target = 0;
         }
     }
-    av_packet_free(&pkt);
-
     if (batch->count == 0) {
         write_err(err_buf, err_cap, "No packets at timestamp", 0);
-        sl_batch_free(batch);
-        return NULL;
+        return -1;
     }
-    return batch;
+    return 0;
 }
-
-// Packet-only decoder: owns an AVCodecContext created from the shared demuxer's codec parameters.
-// It never touches the AVFormatContext after creation, so one instance per thread is safe.
-typedef struct SlBatchDecoder {
-    AVCodecContext *codec_ctx;
-    AVFrame *frame;
-    AVFrame *best_frame;
-    struct SwsContext *sws_ctx;
-} SlBatchDecoder;
 
 void sl_batch_decoder_close(SlBatchDecoder *bd) {
     if (!bd) return;
+    for (int i = 0; i < SL_MAX_PACKETS && bd->batch.pkts[i]; i++) {
+        av_packet_free(&bd->batch.pkts[i]);
+    }
     if (bd->sws_ctx) sws_freeContext(bd->sws_ctx);
     if (bd->frame) av_frame_free(&bd->frame);
     if (bd->best_frame) av_frame_free(&bd->best_frame);
@@ -746,7 +729,6 @@ static int batch_drain(SlBatchDecoder *bd, int64_t target_pts, int turbo_keyfram
 
 int sl_batch_decode_rgb(
     SlBatchDecoder *bd,
-    SlPacketBatch *batch,
     uint32_t target_w,
     uint32_t target_h,
     int turbo_keyframe,
@@ -754,11 +736,12 @@ int sl_batch_decode_rgb(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!bd || !batch || batch->count == 0) {
+    if (!bd || bd->batch.count == 0) {
         write_err(err_buf, err_cap, "Empty packet batch", 0);
         return -1;
     }
 
+    SlPacketBatch *batch = &bd->batch;
     bd->codec_ctx->skip_frame = turbo_keyframe ? AVDISCARD_NONKEY : AVDISCARD_DEFAULT;
     avcodec_flush_buffers(bd->codec_ctx);
     av_frame_unref(bd->best_frame);
@@ -781,6 +764,7 @@ int sl_batch_decode_rgb(
         if (d == 1) reached = 1;
     }
 
+    batch_clear(batch);
     if (!reached && !bd->best_frame->data[0]) {
         avcodec_send_packet(bd->codec_ctx, NULL);
         batch_drain(bd, batch->target_pts, turbo_keyframe, &eof_seen);
@@ -899,6 +883,18 @@ fn copy_dlls_to_target(bin_dir: &Path, out_dir: &Path) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+
+    // Replacing a large, live image cache caused long stalls on the default
+    // Windows heap. Opt in for this process only, including the benchmark.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("screenlist.manifest");
+        println!("cargo:rerun-if-changed=screenlist.manifest");
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let c_file = out_dir.join("libav_bridge.c");
